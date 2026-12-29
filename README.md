@@ -4,7 +4,7 @@ A focused, engine-independent Zig (`0.17.0+`) library providing a **loopback HTT
 
 It is designed for embedding in custom runtimes, language VMs, debuggers, profilers, and tooling that want DevTools connectivity with strict shutdown, backpressure, and delivery-tracking guarantees—without pulling in a JavaScript engine or general-purpose web framework.
 
-Version: `0.1.0`
+Version: `0.1.1`
 
 ## Scope
 
