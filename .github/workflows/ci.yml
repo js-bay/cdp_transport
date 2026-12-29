@@ -37,3 +37,15 @@ jobs:
         run: zig build fuzz --summary all
       - name: Run state_tcas lifecycle model checks and ITF trace replay
         run: zig build test-state-tcas -Dstate-tcas=true --summary all
+      - name: Set up Java for TLC
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Run TLC model checker on lifecycle TLA+ spec
+        run: |
+          set -euo pipefail
+          curl -fsSL -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  tla2tools.jar" | sha256sum -c -
+          java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -metadir /tmp/tlc-tracked -config formal/cdp_transport_lifecycle.cfg formal/cdp_transport_lifecycle_spec.tla
+          java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -metadir /tmp/tlc-untracked -config formal/cdp_transport_lifecycle_untracked.cfg formal/cdp_transport_lifecycle_spec.tla
