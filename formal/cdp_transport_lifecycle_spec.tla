@@ -63,7 +63,7 @@ StartTransport ==
         sessions, observer_set, observer_cleared_outside,
         observer_invoked_after_clear, accepted_tokens, pending_tokens,
         delivered_tokens, deferred_deinit, teardown_count
-    >>
+        >>
 
 OpenSession ==
     /\ state \in {"running", "in_callback"}
@@ -74,7 +74,7 @@ OpenSession ==
         state, observer_set, observer_cleared_outside,
         observer_invoked_after_clear, accepted_tokens, pending_tokens,
         delivered_tokens, deferred_deinit, teardown_count
-    >>
+        >>
 
 RegisterObserver ==
     /\ state \in {"running", "in_callback"}
@@ -86,7 +86,7 @@ RegisterObserver ==
         state, sessions, observer_invoked_after_clear,
         accepted_tokens, pending_tokens, delivered_tokens,
         deferred_deinit, teardown_count
-    >>
+        >>
 
 ClearObserver ==
     /\ state \in {"running", "in_callback"}
@@ -97,7 +97,7 @@ ClearObserver ==
         state, sessions, observer_invoked_after_clear,
         accepted_tokens, pending_tokens, delivered_tokens,
         deferred_deinit, teardown_count
-    >>
+        >>
 
 SendTracked ==
     /\ state \in {"running", "in_callback"}
@@ -111,7 +111,7 @@ SendTracked ==
         state, sessions, observer_set, observer_cleared_outside,
         observer_invoked_after_clear, delivered_tokens,
         deferred_deinit, teardown_count
-    >>
+        >>
 
 EnterCallback ==
     /\ state = "running"
@@ -122,7 +122,7 @@ EnterCallback ==
         sessions, observer_set, observer_cleared_outside,
         observer_invoked_after_clear, accepted_tokens, pending_tokens,
         delivered_tokens, deferred_deinit, teardown_count
-    >>
+        >>
 
 DeliverWire ==
     /\ state \in {"running", "in_callback"}
@@ -136,7 +136,7 @@ DeliverWire ==
     /\ UNCHANGED <<
         state, sessions, observer_set, observer_cleared_outside,
         accepted_tokens, deferred_deinit, teardown_count
-    >>
+        >>
 
 DeliverFail ==
     /\ state \in {"running", "in_callback"}
@@ -150,7 +150,7 @@ DeliverFail ==
     /\ UNCHANGED <<
         state, sessions, observer_set, observer_cleared_outside,
         accepted_tokens, deferred_deinit, teardown_count
-    >>
+        >>
 
 DropOnClose ==
     /\ state \in {"running", "in_callback", "shutting_down"}
@@ -164,7 +164,7 @@ DropOnClose ==
     /\ UNCHANGED <<
         state, sessions, observer_set, observer_cleared_outside,
         accepted_tokens, deferred_deinit, teardown_count
-    >>
+        >>
 
 CloseSession ==
     /\ state \in {"running", "in_callback", "shutting_down"}
@@ -174,7 +174,7 @@ CloseSession ==
         state, observer_set, observer_cleared_outside,
         observer_invoked_after_clear, accepted_tokens, pending_tokens,
         delivered_tokens, deferred_deinit, teardown_count
-    >>
+        >>
 
 RequestDeinit ==
     /\ state \in {"running", "in_callback"}
@@ -188,7 +188,7 @@ RequestDeinit ==
         sessions, observer_set, observer_cleared_outside,
         observer_invoked_after_clear, accepted_tokens, pending_tokens,
         delivered_tokens, teardown_count
-    >>
+        >>
 
 LeaveCallback ==
     /\ state = "in_callback"
@@ -198,7 +198,7 @@ LeaveCallback ==
         sessions, observer_set, observer_cleared_outside,
         observer_invoked_after_clear, accepted_tokens, pending_tokens,
         delivered_tokens, teardown_count
-    >>
+        >>
 
 FinishTeardown ==
     /\ state = "shutting_down"
@@ -211,7 +211,7 @@ FinishTeardown ==
     /\ UNCHANGED <<
         sessions, observer_cleared_outside, observer_invoked_after_clear,
         accepted_tokens, pending_tokens, delivered_tokens, deferred_deinit
-    >>
+        >>
 
 Next ==
     \/ StartTransport
