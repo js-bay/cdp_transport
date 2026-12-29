@@ -111,3 +111,125 @@ pub fn parseClientFrameHeader(buf: []const u8, max_message_bytes: usize) FrameHe
         .header_len = offset + 4,
     } };
 }
+
+pub const FragmentStep = enum {
+    start_message,
+    append_fragment,
+    finish_message,
+    single_text,
+    pong,
+    ignore,
+    close_normal,
+    close_protocol_error,
+    close_unsupported,
+    close_too_large,
+};
+
+/// Pure RFC 6455 text fragmentation state machine with saturating cumulative size tracking.
+pub const FragmentState = struct {
+    active: bool = false,
+    accumulated_len: usize = 0,
+
+    pub fn step(self: *FragmentState, fin: bool, opcode: u4, payload_len: usize, max_message_bytes: usize) FragmentStep {
+        if (opcode >= 0x8 and (!fin or payload_len > 125)) {
+            return .close_protocol_error;
+        }
+        return switch (opcode) {
+            0x0 => {
+                if (!self.active) return .close_protocol_error;
+                if (payload_len > max_message_bytes -| self.accumulated_len) {
+                    return .close_too_large;
+                }
+                self.accumulated_len += payload_len;
+                if (fin) {
+                    self.active = false;
+                    self.accumulated_len = 0;
+                    return .finish_message;
+                }
+                return .append_fragment;
+            },
+            0x1 => {
+                if (self.active) return .close_protocol_error;
+                if (payload_len > max_message_bytes) return .close_too_large;
+                if (fin) return .single_text;
+                self.active = true;
+                self.accumulated_len = payload_len;
+                return .start_message;
+            },
+            0x2 => if (self.active) .close_protocol_error else .close_unsupported,
+            0x8 => .close_normal,
+            0x9 => .pong,
+            0xA => .ignore,
+            else => .close_unsupported,
+        };
+    }
+};
+
+fn isRfc3986Unreserved(c: u8) bool {
+    return (c >= 'A' and c <= 'Z') or
+        (c >= 'a' and c <= 'z') or
+        (c >= '0' and c <= '9') or
+        c == '-' or c == '.' or c == '_' or c == '~';
+}
+
+fn hexDigitUpper(n: u8) u8 {
+    return if (n < 10) '0' + n else 'A' + (n - 10);
+}
+
+fn hexValue(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+pub const DecodedSegment = struct {
+    bytes: []const u8,
+    owned: bool,
+};
+
+/// Percent-encode a URI path segment according to RFC 3986 unreserved characters.
+pub fn percentEncodePathSegment(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var extra: usize = 0;
+    for (raw) |c| {
+        if (!isRfc3986Unreserved(c)) extra += 2;
+    }
+    const out = try allocator.alloc(u8, raw.len + extra);
+    var i: usize = 0;
+    for (raw) |c| {
+        if (isRfc3986Unreserved(c)) {
+            out[i] = c;
+            i += 1;
+        } else {
+            out[i] = '%';
+            out[i + 1] = hexDigitUpper(c >> 4);
+            out[i + 2] = hexDigitUpper(c & 0x0F);
+            i += 3;
+        }
+    }
+    return out;
+}
+
+/// Percent-decode a URI path segment, rejecting truncated or non-hex escape sequences with `error.InvalidEscape`.
+pub fn percentDecode(allocator: std.mem.Allocator, raw: []const u8) !DecodedSegment {
+    if (std.mem.indexOfScalar(u8, raw, '%') == null) {
+        return .{ .bytes = raw, .owned = false };
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '%') {
+            if (i + 2 >= raw.len) return error.InvalidEscape;
+            const hi = hexValue(raw[i + 1]) orelse return error.InvalidEscape;
+            const lo = hexValue(raw[i + 2]) orelse return error.InvalidEscape;
+            out.appendAssumeCapacity((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.appendAssumeCapacity(raw[i]);
+            i += 1;
+        }
+    }
+    return .{ .bytes = try out.toOwnedSlice(allocator), .owned = true };
+}

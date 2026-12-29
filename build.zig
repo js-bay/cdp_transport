@@ -5,6 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const ohos_sysroot = b.option([]const u8, "ohos-sysroot", "OpenHarmony native sysroot directory for OHOS targets");
     const tsan = b.option(bool, "tsan", "Build tests with ThreadSanitizer") orelse false;
+    const enable_state_tcas = b.option(bool, "state-tcas", "Enable state_tcas lifecycle exploration, TLA+ lock, and ITF trace tests") orelse false;
     const is_ohos = target.result.abi == .ohos or target.result.abi == .ohoseabi;
 
     const wake_loop = b.dependency("wake_loop", .{
@@ -61,6 +62,50 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(tests);
     b.step("test", "Run CDP HTTP/WebSocket transport tests").dependOn(&run_tests.step);
     b.step("test-build", "Compile CDP HTTP/WebSocket transport tests without running them").dependOn(&tests.step);
+
+    const fuzz_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/fuzz_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = if (tsan) true else null,
+            .imports = &.{
+                .{ .name = "cdp_transport", .module = transport },
+            },
+        }),
+        .filters = &.{"fuzz "},
+    });
+    const run_fuzz = b.addRunArtifact(fuzz_tests);
+    b.step("fuzz", "Run cdp_transport fuzz tests against seed corpora").dependOn(&run_fuzz.step);
+
+    const test_state_tcas_step = b.step("test-state-tcas", "Run state_tcas lifecycle exploration, TLA+ lock, and ITF trace replay tests");
+    const state_tcas_dep = if (enable_state_tcas) b.lazyDependency("state_tcas", .{
+        .target = target,
+        .optimize = optimize,
+    }) else null;
+    if (state_tcas_dep) |dep| {
+        const state_tcas_mod = dep.module("state_tcas");
+        const state_tcas_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/state_tcas_lifecycle_harness.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .sanitize_thread = if (tsan) true else null,
+                .imports = &.{
+                    .{ .name = "cdp_transport", .module = transport },
+                    .{ .name = "state_tcas", .module = state_tcas_mod },
+                },
+            }),
+        });
+        const run_state_tcas = b.addRunArtifact(state_tcas_tests);
+        run_state_tcas.setCwd(b.path("."));
+        test_state_tcas_step.dependOn(&run_state_tcas.step);
+    } else {
+        const fail_step = b.addFail("state_tcas is disabled; pass -Dstate-tcas=true");
+        test_state_tcas_step.dependOn(&fail_step.step);
+    }
 
     const example = b.addExecutable(.{
         .name = "echo-server",

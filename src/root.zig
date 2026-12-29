@@ -944,72 +944,8 @@ fn writeTargetList(t: *Transport, stream: RawSocket) !void {
     try writeJsonResponse(stream, aw.written(), &t.shutdown);
 }
 
-fn isRfc3986Unreserved(c: u8) bool {
-    return (c >= 'A' and c <= 'Z') or
-        (c >= 'a' and c <= 'z') or
-        (c >= '0' and c <= '9') or
-        c == '-' or c == '.' or c == '_' or c == '~';
-}
-
-fn hexDigitUpper(n: u8) u8 {
-    return if (n < 10) '0' + n else 'A' + (n - 10);
-}
-
-fn percentEncodePathSegment(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var extra: usize = 0;
-    for (raw) |c| {
-        if (!isRfc3986Unreserved(c)) extra += 2;
-    }
-    const out = try allocator.alloc(u8, raw.len + extra);
-    var i: usize = 0;
-    for (raw) |c| {
-        if (isRfc3986Unreserved(c)) {
-            out[i] = c;
-            i += 1;
-        } else {
-            out[i] = '%';
-            out[i + 1] = hexDigitUpper(c >> 4);
-            out[i + 2] = hexDigitUpper(c & 0x0F);
-            i += 3;
-        }
-    }
-    return out;
-}
-
-fn hexValue(c: u8) ?u8 {
-    if (c >= '0' and c <= '9') return c - '0';
-    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
-    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
-    return null;
-}
-
-const DecodedSegment = struct {
-    bytes: []const u8,
-    owned: bool,
-};
-
-fn percentDecode(allocator: std.mem.Allocator, raw: []const u8) !DecodedSegment {
-    if (std.mem.indexOfScalar(u8, raw, '%') == null) {
-        return .{ .bytes = raw, .owned = false };
-    }
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, raw.len);
-    var i: usize = 0;
-    while (i < raw.len) {
-        if (raw[i] == '%') {
-            if (i + 2 >= raw.len) return error.InvalidEscape;
-            const hi = hexValue(raw[i + 1]) orelse return error.InvalidEscape;
-            const lo = hexValue(raw[i + 2]) orelse return error.InvalidEscape;
-            out.appendAssumeCapacity((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.appendAssumeCapacity(raw[i]);
-            i += 1;
-        }
-    }
-    return .{ .bytes = try out.toOwnedSlice(allocator), .owned = true };
-}
+const percentEncodePathSegment = wire_parse.percentEncodePathSegment;
+const percentDecode = wire_parse.percentDecode;
 
 fn writeJsonFmt(allocator: std.mem.Allocator, writer: anytype, comptime fmt: []const u8, args: anytype) !void {
     const s = try std.fmt.allocPrint(allocator, fmt, args);
@@ -1252,7 +1188,7 @@ fn readLoop(sess: *Session) !bool {
     const t = sess.transport;
     // Reused per-frame buffer for small frames; for large ones, allocate.
     var small: [4096]u8 = undefined;
-    var frag_active: bool = false;
+    var frag_state: wire_parse.FragmentState = .{};
     var frag_buf: std.ArrayList(u8) = .empty;
     defer frag_buf.deinit(t.allocator);
 
@@ -1307,52 +1243,41 @@ fn readLoop(sess: *Session) !bool {
         for (payload, 0..) |*p, i| p.* ^= mask_key[i & 3];
 
         // Control frames must not be fragmented and may be interleaved within a fragmented data message (RFC 6455 §5.4).
-        switch (opcode) {
-            0x0 => { // continuation
-                if (!frag_active) {
-                    sess.enqueueClose(1002);
-                    return true;
-                }
-                if (payload.len > t.max_message_bytes -| frag_buf.items.len) {
-                    sess.enqueueClose(1009);
-                    return true;
-                }
+        switch (frag_state.step(fin, opcode, payload.len, t.max_message_bytes)) {
+            .start_message => {
+                frag_buf.clearRetainingCapacity();
                 try frag_buf.appendSlice(t.allocator, payload);
-                if (fin) {
-                    frag_active = false;
-                    t.fire(.{ .kind = .message, .session_id = sess.id, .payload = frag_buf.items });
-                    frag_buf.deinit(t.allocator);
-                    frag_buf = .empty;
-                }
             },
-            0x1 => { // text
-                if (frag_active) {
-                    sess.enqueueClose(1002);
-                    return true;
-                }
-                if (fin) {
-                    t.fire(.{ .kind = .message, .session_id = sess.id, .payload = payload });
-                } else {
-                    frag_buf.clearRetainingCapacity();
-                    try frag_buf.appendSlice(t.allocator, payload);
-                    frag_active = true;
-                }
+            .append_fragment => {
+                try frag_buf.appendSlice(t.allocator, payload);
             },
-            0x2 => { // binary — not supported
-                sess.enqueueClose(if (frag_active) 1002 else 1003);
-                return true;
+            .finish_message => {
+                try frag_buf.appendSlice(t.allocator, payload);
+                t.fire(.{ .kind = .message, .session_id = sess.id, .payload = frag_buf.items });
+                frag_buf.deinit(t.allocator);
+                frag_buf = .empty;
             },
-            0x8 => { // close
+            .single_text => {
+                t.fire(.{ .kind = .message, .session_id = sess.id, .payload = payload });
+            },
+            .pong => {
+                _ = sess.enqueue(.pong, payload, true, 0);
+            },
+            .ignore => {},
+            .close_normal => {
                 sess.enqueueClose(1000);
                 return true;
             },
-            0x9 => { // ping
-                _ = sess.enqueue(.pong, payload, true, 0);
+            .close_protocol_error => {
+                sess.enqueueClose(1002);
+                return true;
             },
-            0xA => { // pong — ignore
-            },
-            else => {
+            .close_unsupported => {
                 sess.enqueueClose(1003);
+                return true;
+            },
+            .close_too_large => {
+                sess.enqueueClose(1009);
                 return true;
             },
         }

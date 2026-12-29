@@ -8,6 +8,11 @@
             .url = "git+https://github.com/js-bay/wake_loop.git#v0.1.0",
             .hash = "wake_loop-0.1.0-J7pawap-AgA0cjPXZ7MO9PaV4zf6MnhBMc_qGI--okI3",
         },
+        .state_tcas = .{
+            .url = "git+https://github.com/lbb00/state_tcas.git#v0.3.1",
+            .hash = "state_tcas-0.3.1-4jw0KOc_BwDoNgKW5lFxvB6MrNbAzuu-llwW9K6VyGcN",
+            .lazy = true,
+        },
     },
     .paths = .{
         "LICENSE",
@@ -16,6 +21,7 @@
         "build.zig.zon",
         "docs",
         "examples",
+        "formal",
         "src",
     },
 }

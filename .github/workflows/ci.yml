@@ -25,3 +25,15 @@ jobs:
         run: zig build test -Doptimize=ReleaseSafe --summary all
       - name: Check example
         run: zig build check-example
+
+  formal-and-fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Run fuzz seed corpora
+        run: zig build fuzz --summary all
+      - name: Run state_tcas lifecycle model checks and ITF trace replay
+        run: zig build test-state-tcas -Dstate-tcas=true --summary all

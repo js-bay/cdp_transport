@@ -1,0 +1,186 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "description": "Positive lifecycle trace covering tracked delivery, re-entrant deinit deferral, drop on shutdown, and single teardown"
+  },
+  "vars": [
+    "state",
+    "sessions",
+    "observer_set",
+    "pending_tokens",
+    "delivered_tokens",
+    "deferred_deinit",
+    "teardown_count"
+  ],
+  "states": [
+    {
+      "#meta": {
+        "index": 0
+      },
+      "action": "init",
+      "state": "stopped",
+      "sessions": 0,
+      "observer_set": false,
+      "pending_tokens": 0,
+      "delivered_tokens": 0,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 1
+      },
+      "action": "start_transport",
+      "state": "running",
+      "sessions": 0,
+      "observer_set": false,
+      "pending_tokens": 0,
+      "delivered_tokens": 0,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 2
+      },
+      "action": "register_observer",
+      "state": "running",
+      "sessions": 0,
+      "observer_set": true,
+      "pending_tokens": 0,
+      "delivered_tokens": 0,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 3
+      },
+      "action": "open_session",
+      "state": "running",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 0,
+      "delivered_tokens": 0,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 4
+      },
+      "action": "send_tracked",
+      "state": "running",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 1,
+      "delivered_tokens": 0,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 5
+      },
+      "action": "enter_callback",
+      "state": "in_callback",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 1,
+      "delivered_tokens": 0,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 6
+      },
+      "action": "deliver_wire",
+      "state": "in_callback",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 0,
+      "delivered_tokens": 1,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 7
+      },
+      "action": "send_tracked",
+      "state": "in_callback",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 1,
+      "delivered_tokens": 1,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 8
+      },
+      "action": "request_deinit",
+      "state": "in_callback",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 1,
+      "delivered_tokens": 1,
+      "deferred_deinit": true,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 9
+      },
+      "action": "leave_callback",
+      "state": "shutting_down",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 1,
+      "delivered_tokens": 1,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 10
+      },
+      "action": "drop_on_close",
+      "state": "shutting_down",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 0,
+      "delivered_tokens": 2,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 11
+      },
+      "action": "close_session",
+      "state": "shutting_down",
+      "sessions": 0,
+      "observer_set": true,
+      "pending_tokens": 0,
+      "delivered_tokens": 2,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 12
+      },
+      "action": "finish_teardown",
+      "state": "destroyed",
+      "sessions": 0,
+      "observer_set": false,
+      "pending_tokens": 0,
+      "delivered_tokens": 2,
+      "deferred_deinit": false,
+      "teardown_count": 1
+    }
+  ]
+}

@@ -74,7 +74,16 @@ zig build test --summary all
 zig build test-fmt
 zig build check-example
 zig build check-tests -Dtarget=x86_64-linux-gnu
+zig build fuzz --summary all
+zig build test-state-tcas -Dstate-tcas=true --summary all
 ```
+
+## Fuzzing and formal artifacts
+
+- `zig build fuzz --summary all` runs the pure-Zig fuzz harnesses in [`src/fuzz_tests.zig`](src/fuzz_tests.zig) against their checked-in seed corpora (HTTP upgrade request parsing, RFC 6455 client frame header parsing, RFC 3986 percent-encoding round-trips and malformed escapes, and fragmented WebSocket frame sequences).
+- `zig build test-state-tcas -Dstate-tcas=true --summary all` fetches the lazy `state_tcas` dependency (`v0.3.1`), runs exhaustive bounded `dfsKeyed` exploration of the session × delivery observer × tracked token × re-entrant `deinit` lifecycle model in [`src/state_tcas_lifecycle_harness.zig`](src/state_tcas_lifecycle_harness.zig), locks [`formal/cdp_transport_lifecycle_model.tla`](formal/cdp_transport_lifecycle_model.tla) against Zig declarations, validates [`formal/cdp_transport_lifecycle_spec.tla`](formal/cdp_transport_lifecycle_spec.tla) syntax and `EXTENDS` clause, and replays positive/negative ITF traces ([`formal/positive_lifecycle_trace.json`](formal/positive_lifecycle_trace.json), [`formal/negative_double_delivery_trace.json`](formal/negative_double_delivery_trace.json)).
+- Standard consumers building without `-Dstate-tcas=true` do not fetch `state_tcas`.
+- [`formal/cdp_transport_lifecycle.cfg`](formal/cdp_transport_lifecycle.cfg) is provided for optional external TLC checking. Neither TLC nor Lean 4 proofs are executed automatically in CI.
 
 ## License
 

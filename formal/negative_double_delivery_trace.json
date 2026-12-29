@@ -1,0 +1,108 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "description": "Counterexample trace attempting double terminal delivery for a single accepted nonzero token"
+  },
+  "vars": [
+    "state",
+    "sessions",
+    "observer_set",
+    "pending_tokens",
+    "delivered_tokens",
+    "deferred_deinit",
+    "teardown_count"
+  ],
+  "states": [
+    {
+      "#meta": {
+        "index": 0
+      },
+      "action": "init",
+      "state": "stopped",
+      "sessions": 0,
+      "observer_set": false,
+      "pending_tokens": 0,
+      "delivered_tokens": 0,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 1
+      },
+      "action": "start_transport",
+      "state": "running",
+      "sessions": 0,
+      "observer_set": false,
+      "pending_tokens": 0,
+      "delivered_tokens": 0,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 2
+      },
+      "action": "register_observer",
+      "state": "running",
+      "sessions": 0,
+      "observer_set": true,
+      "pending_tokens": 0,
+      "delivered_tokens": 0,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 3
+      },
+      "action": "open_session",
+      "state": "running",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 0,
+      "delivered_tokens": 0,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 4
+      },
+      "action": "send_tracked",
+      "state": "running",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 1,
+      "delivered_tokens": 0,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 5
+      },
+      "action": "deliver_wire",
+      "state": "running",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 0,
+      "delivered_tokens": 1,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    },
+    {
+      "#meta": {
+        "index": 6
+      },
+      "action": "deliver_fail",
+      "state": "running",
+      "sessions": 1,
+      "observer_set": true,
+      "pending_tokens": 0,
+      "delivered_tokens": 2,
+      "deferred_deinit": false,
+      "teardown_count": 0
+    }
+  ]
+}
