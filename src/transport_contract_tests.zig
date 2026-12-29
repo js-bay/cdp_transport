@@ -63,21 +63,21 @@ fn readHttpHeaders(alloc: std.mem.Allocator, stream: TestStream) ![]u8 {
     return list.toOwnedSlice(alloc);
 }
 
-/// Write a masked client-to-server text frame.
-fn writeMaskedText(stream: TestStream, text: []const u8) !void {
+/// Write a masked client-to-server WebSocket frame with explicit FIN and opcode.
+fn writeMaskedFrame(stream: TestStream, fin: bool, opcode: u4, payload: []const u8) !void {
     var header: [14]u8 = undefined;
     var hlen: usize = 0;
-    header[0] = 0x80 | 0x1; // FIN + text
-    if (text.len <= 125) {
-        header[1] = 0x80 | @as(u8, @intCast(text.len));
+    header[0] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, opcode);
+    if (payload.len <= 125) {
+        header[1] = 0x80 | @as(u8, @intCast(payload.len));
         hlen = 2;
-    } else if (text.len <= 0xFFFF) {
+    } else if (payload.len <= 0xFFFF) {
         header[1] = 0x80 | 126;
-        std.mem.writeInt(u16, header[2..4], @as(u16, @intCast(text.len)), .big);
+        std.mem.writeInt(u16, header[2..4], @as(u16, @intCast(payload.len)), .big);
         hlen = 4;
     } else {
         header[1] = 0x80 | 127;
-        std.mem.writeInt(u64, header[2..10], @as(u64, text.len), .big);
+        std.mem.writeInt(u64, header[2..10], @as(u64, payload.len), .big);
         hlen = 10;
     }
     const mask_key: [4]u8 = .{ 0x12, 0x34, 0x56, 0x78 };
@@ -85,17 +85,21 @@ fn writeMaskedText(stream: TestStream, text: []const u8) !void {
     hlen += 4;
     try stream.writeAll(header[0..hlen]);
 
-    // Mask and write payload in chunks.
     var masked_buf: [1024]u8 = undefined;
     var off: usize = 0;
-    while (off < text.len) {
-        const chunk = @min(masked_buf.len, text.len - off);
+    while (off < payload.len) {
+        const chunk = @min(masked_buf.len, payload.len - off);
         for (0..chunk) |i| {
-            masked_buf[i] = text[off + i] ^ mask_key[(off + i) & 3];
+            masked_buf[i] = payload[off + i] ^ mask_key[(off + i) & 3];
         }
         try stream.writeAll(masked_buf[0..chunk]);
         off += chunk;
     }
+}
+
+/// Write a masked client-to-server text frame.
+fn writeMaskedText(stream: TestStream, text: []const u8) !void {
+    return writeMaskedFrame(stream, true, 0x1, text);
 }
 
 /// Write a masked close frame.
@@ -476,5 +480,310 @@ test "transport: deinit joins all threads" {
         var drain: [64]u8 = undefined;
         _ = stream.read(&drain) catch {};
         stream.close();
+    }
+}
+
+test "transport: HTTP /json/version round-trips all five escaped fields" {
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
+    const t = try transport.Transport.init(alloc, 0);
+    const info: transport.VersionInfo = .{
+        .browser = "rt\"1\\a\x01",
+        .protocol_version = "1.3\"\\\x01",
+        .v8_version = "0\"v8\\\x01",
+        .webkit_version = "wk\"0\\\x01",
+        .user_agent = "ua\"test\\\x01",
+    };
+    t.setVersionInfo(info);
+    var state = HandlerState{};
+    defer {
+        t.deinit();
+        state.order_mu.deinit();
+    }
+    try t.start(&state, handler);
+
+    const stream = try connect(t.boundPort());
+    defer stream.close();
+    try stream.writeAll("GET /json/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const resp = try readFullHttp(alloc, stream);
+    defer alloc.free(resp);
+
+    try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+    const body_start = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return error.BadResponse;
+    const body = resp[body_start + 4 ..];
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings(info.browser, obj.get("Browser").?.string);
+    try testing.expectEqualStrings(info.protocol_version, obj.get("Protocol-Version").?.string);
+    try testing.expectEqualStrings(info.v8_version, obj.get("V8-Version").?.string);
+    try testing.expectEqualStrings(info.webkit_version, obj.get("WebKit-Version").?.string);
+    try testing.expectEqualStrings(info.user_agent, obj.get("User-Agent").?.string);
+}
+
+test "transport: fragmented text message with interleaved ping is reassembled once" {
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
+    const t = try transport.Transport.init(alloc, 0);
+    var state = HandlerState{
+        .echo = true,
+        .transport = t,
+        .order_alloc = alloc,
+    };
+    defer {
+        t.deinit();
+        state.order.deinit(alloc);
+        state.order_mu.deinit();
+    }
+    t.setDiscoveryTarget(.{
+        .title = "frag",
+        .kind = "node",
+        .url = "x",
+        .id = "t-frag",
+    });
+    try t.start(&state, handler);
+
+    const stream = try connect(t.boundPort());
+    defer stream.close();
+    try stream.writeAll(
+        "GET /t-frag HTTP/1.1\r\n" ++
+            "Host: localhost\r\n" ++
+            "Upgrade: websocket\r\n" ++
+            "Connection: Upgrade\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+    );
+    const hdrs = try readHttpHeaders(alloc, stream);
+    defer alloc.free(hdrs);
+    try testing.expect(std.mem.startsWith(u8, hdrs, "HTTP/1.1 101"));
+
+    try writeMaskedFrame(stream, false, 0x1, "hel");
+    try writeMaskedFrame(stream, true, 0x9, "p");
+    try writeMaskedFrame(stream, false, 0x0, "lo ");
+    try writeMaskedFrame(stream, true, 0x0, "world");
+
+    const pong = try readFrame(alloc, stream);
+    defer alloc.free(pong.payload);
+    try testing.expectEqual(@as(u8, 0xA), pong.opcode);
+    try testing.expectEqualStrings("p", pong.payload);
+
+    const msg = try readFrame(alloc, stream);
+    defer alloc.free(msg.payload);
+    try testing.expectEqual(@as(u8, 0x1), msg.opcode);
+    try testing.expectEqualStrings("hello world", msg.payload);
+
+    try writeMaskedClose(stream, 1000);
+    const close_frame = try readFrame(alloc, stream);
+    defer alloc.free(close_frame.payload);
+    try testing.expectEqual(@as(u8, 0x8), close_frame.opcode);
+
+    var spins: usize = 0;
+    while (state.closed_count.load(.seq_cst) == 0 and spins < 200) : (spins += 1) {
+        wake_loop.sleepMs(10);
+    }
+    state.order_mu.lock();
+    defer state.order_mu.unlock();
+    var msg_count: usize = 0;
+    for (state.order.items) |k| {
+        if (k == .message) msg_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), msg_count);
+}
+
+test "transport: invalid fragmentation sequences close with protocol error or too large" {
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
+    const t = try transport.Transport.initWithOptions(alloc, 0, .{
+        .max_message_bytes = 8,
+        .max_backlog_bytes = 8,
+    });
+    var state = HandlerState{};
+    defer {
+        t.deinit();
+        state.order_mu.deinit();
+    }
+    t.setDiscoveryTarget(.{
+        .title = "frag-err",
+        .kind = "node",
+        .url = "x",
+        .id = "t-frag-err",
+    });
+    try t.start(&state, handler);
+
+    // Unexpected continuation frame -> 1002.
+    {
+        const stream = try connect(t.boundPort());
+        defer stream.close();
+        try stream.writeAll(
+            "GET /t-frag-err HTTP/1.1\r\n" ++
+                "Host: localhost\r\n" ++
+                "Upgrade: websocket\r\n" ++
+                "Connection: Upgrade\r\n" ++
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+                "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+        const hdrs = try readHttpHeaders(alloc, stream);
+        defer alloc.free(hdrs);
+        try testing.expect(std.mem.startsWith(u8, hdrs, "HTTP/1.1 101"));
+        try writeMaskedFrame(stream, true, 0x0, "x");
+        const close_frame = try readFrame(alloc, stream);
+        defer alloc.free(close_frame.payload);
+        try testing.expectEqual(@as(u8, 0x8), close_frame.opcode);
+        try testing.expectEqual(@as(u16, 1002), std.mem.readInt(u16, close_frame.payload[0..2], .big));
+    }
+
+    // Nested text frame inside an active fragmented message -> 1002.
+    {
+        const stream = try connect(t.boundPort());
+        defer stream.close();
+        try stream.writeAll(
+            "GET /t-frag-err HTTP/1.1\r\n" ++
+                "Host: localhost\r\n" ++
+                "Upgrade: websocket\r\n" ++
+                "Connection: Upgrade\r\n" ++
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+                "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+        const hdrs = try readHttpHeaders(alloc, stream);
+        defer alloc.free(hdrs);
+        try testing.expect(std.mem.startsWith(u8, hdrs, "HTTP/1.1 101"));
+        try writeMaskedFrame(stream, false, 0x1, "abc");
+        try writeMaskedFrame(stream, true, 0x1, "def");
+        const close_frame = try readFrame(alloc, stream);
+        defer alloc.free(close_frame.payload);
+        try testing.expectEqual(@as(u8, 0x8), close_frame.opcode);
+        try testing.expectEqual(@as(u16, 1002), std.mem.readInt(u16, close_frame.payload[0..2], .big));
+    }
+
+    // Cumulative fragment length exceeding max_message_bytes -> 1009.
+    {
+        const stream = try connect(t.boundPort());
+        defer stream.close();
+        try stream.writeAll(
+            "GET /t-frag-err HTTP/1.1\r\n" ++
+                "Host: localhost\r\n" ++
+                "Upgrade: websocket\r\n" ++
+                "Connection: Upgrade\r\n" ++
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+                "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+        const hdrs = try readHttpHeaders(alloc, stream);
+        defer alloc.free(hdrs);
+        try testing.expect(std.mem.startsWith(u8, hdrs, "HTTP/1.1 101"));
+        try writeMaskedFrame(stream, false, 0x1, "12345");
+        try writeMaskedFrame(stream, true, 0x0, "6789");
+        const close_frame = try readFrame(alloc, stream);
+        defer alloc.free(close_frame.payload);
+        try testing.expectEqual(@as(u8, 0x8), close_frame.opcode);
+        try testing.expectEqual(@as(u16, 1009), std.mem.readInt(u16, close_frame.payload[0..2], .big));
+    }
+}
+
+test "transport: sendTrackedText refuses nonzero token without tracked delivery support" {
+    const Stub = struct {
+        send_calls: usize = 0,
+
+        fn start(_: *anyopaque, _: ?*anyopaque, _: transport.EventHandler) anyerror!void {}
+        fn deinit(_: *anyopaque) void {}
+        fn sendText(ctx: *anyopaque, _: transport.SessionId, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.send_calls += 1;
+            return true;
+        }
+        fn broadcastText(_: *anyopaque, _: []const u8) void {}
+        fn closeSession(_: *anyopaque, _: transport.SessionId) void {}
+
+        const vtable: transport.TransportInterface.VTable = .{
+            .start = start,
+            .deinit = deinit,
+            .send_text = sendText,
+            .broadcast_text = broadcastText,
+            .close_session = closeSession,
+        };
+    };
+
+    var stub = Stub{};
+    var iface: transport.TransportInterface = .{ .ctx = &stub, .vtable = &Stub.vtable };
+    try testing.expect(!iface.supportsTrackedDelivery());
+    try testing.expect(!iface.sendTrackedText(1, "tracked", 42));
+    try testing.expectEqual(@as(usize, 0), stub.send_calls);
+    try testing.expect(iface.sendTrackedText(1, "untracked", 0));
+    try testing.expectEqual(@as(usize, 1), stub.send_calls);
+}
+
+test "transport: discovery percent-encodes target id and matches encoded upgrade path" {
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
+    const t = try transport.Transport.init(alloc, 0);
+    var state = HandlerState{};
+    defer {
+        t.deinit();
+        state.order_mu.deinit();
+    }
+    const raw_id = "target /1?a=b%c";
+    t.setDiscoveryTarget(.{
+        .title = "encoded",
+        .kind = "node",
+        .url = "file:///app",
+        .id = raw_id,
+    });
+    try t.start(&state, handler);
+
+    // Discovery JSON keeps raw id and percent-encodes URL path segments.
+    {
+        const stream = try connect(t.boundPort());
+        defer stream.close();
+        try stream.writeAll("GET /json/list HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const resp = try readFullHttp(alloc, stream);
+        defer alloc.free(resp);
+        const body_start = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return error.BadResponse;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, resp[body_start + 4 ..], .{});
+        defer parsed.deinit();
+        const item = parsed.value.array.items[0].object;
+        try testing.expectEqualStrings(raw_id, item.get("id").?.string);
+        const expected_ws = try std.fmt.allocPrint(alloc, "ws://localhost:{d}/target%20%2F1%3Fa%3Db%25c", .{t.boundPort()});
+        defer alloc.free(expected_ws);
+        try testing.expectEqualStrings(expected_ws, item.get("webSocketDebuggerUrl").?.string);
+        const expected_fe = try std.fmt.allocPrint(alloc, "devtools://devtools/bundled/js_app.html?ws=localhost:{d}/target%20%2F1%3Fa%3Db%25c", .{t.boundPort()});
+        defer alloc.free(expected_fe);
+        try testing.expectEqualStrings(expected_fe, item.get("devtoolsFrontendUrl").?.string);
+    }
+
+    // Upgrade with percent-encoded target id succeeds.
+    {
+        const stream = try connect(t.boundPort());
+        defer stream.close();
+        try stream.writeAll(
+            "GET /target%20%2F1%3Fa%3Db%25c HTTP/1.1\r\n" ++
+                "Host: localhost\r\n" ++
+                "Upgrade: websocket\r\n" ++
+                "Connection: Upgrade\r\n" ++
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+                "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+        const hdrs = try readHttpHeaders(alloc, stream);
+        defer alloc.free(hdrs);
+        try testing.expect(std.mem.startsWith(u8, hdrs, "HTTP/1.1 101"));
+    }
+
+    // Invalid percent-encoding returns 400 Bad Request.
+    {
+        const stream = try connect(t.boundPort());
+        defer stream.close();
+        try stream.writeAll(
+            "GET /%ZZ HTTP/1.1\r\n" ++
+                "Host: localhost\r\n" ++
+                "Upgrade: websocket\r\n" ++
+                "Connection: Upgrade\r\n" ++
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+                "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+        const hdrs = try readHttpHeaders(alloc, stream);
+        defer alloc.free(hdrs);
+        try testing.expect(std.mem.startsWith(u8, hdrs, "HTTP/1.1 400 Bad Request"));
     }
 }

@@ -38,5 +38,7 @@ pub fn main() !void {
         "CDP transport listening on http://127.0.0.1:{d}/json/list\n",
         .{t.boundPort()},
     );
+    // Keep the smoke-test demo alive briefly before shutting down cleanly.
+    // Real hosts block on their application loop or shutdown signal instead.
     wake_loop.sleepMs(100);
 }

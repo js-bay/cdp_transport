@@ -357,7 +357,8 @@ pub const Transport = struct {
     /// Monotonic session id counter (starts at 1).
     next_session_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
 
-    /// Owned copies of DiscoveryTarget string fields (they may reference caller-owned memory that outlives a single call to setDiscoveryTarget, so we duplicate to be safe).
+    /// Owned copies of DiscoveryTarget string fields (they may reference caller-owned memory that outlives a single call to setDiscoveryTarget, so we duplicate to be safe). Protected by `config_mu` together with `protocol_json` and `version_info`.
+    config_mu: wake_loop.Mutex = .{},
     target_title: []u8 = &.{},
     target_kind: []u8 = &.{},
     target_url: []u8 = &.{},
@@ -368,6 +369,8 @@ pub const Transport = struct {
     /// Borrowed `/json/version` metadata. Slices must outlive this transport.
     version_info: VersionInfo = .{},
     delivery_mu: wake_loop.Mutex = .{},
+    delivery_cv: wake_loop.Condition = .init,
+    delivery_inflight: usize = 0,
     delivery_observer: ?*const fn (?*anyopaque, SessionId, u64) void = null,
     delivery_observer_ctx: ?*anyopaque = null,
     nested_deliveries: [max_nested_deliveries]NestedDelivery = undefined,
@@ -402,11 +405,15 @@ pub const Transport = struct {
 
     /// Configures the JSON served from `/json/protocol`. This transport does not own the slice, so pass static or otherwise long-lived storage.
     pub fn setProtocolJson(self: *Transport, protocol_json: []const u8) void {
+        self.config_mu.lock();
+        defer self.config_mu.unlock();
         self.protocol_json = protocol_json;
     }
 
     /// Configures metadata served from `/json/version`. Slices must outlive this transport.
     pub fn setVersionInfo(self: *Transport, info: VersionInfo) void {
+        self.config_mu.lock();
+        defer self.config_mu.unlock();
         self.version_info = info;
     }
 
@@ -415,7 +422,7 @@ pub const Transport = struct {
         return &self.interface;
     }
 
-    /// Outside an event handler, waits for every owned thread and socket. In this transport's handler, requests shutdown and returns; the last worker releases the transport after all callbacks have unwound. The allocator and handler context must outlive that deferred release.
+    /// Outside an active transport callback (`EventHandler` or delivery observer), waits for every owned thread, socket, and active callback before freeing the transport. Inside an active callback on this transport, requests shutdown and returns immediately; the final worker or callback lease releases the transport after all callbacks have unwound. The allocator and callback contexts must outlive that deferred release.
     pub fn deinit(self: *Transport) void {
         _ = self.close_deadline_ms.cmpxchgStrong(
             0,
@@ -471,6 +478,8 @@ pub const Transport = struct {
         self.sessions.deinit(alloc);
         self.workers_changed.deinit();
         self.workers_mu.deinit();
+        self.config_mu.deinit();
+        self.delivery_cv.deinit();
         self.delivery_mu.deinit();
         self.sessions_mu.deinit();
         alloc.free(self.target_title);
@@ -499,15 +508,21 @@ pub const Transport = struct {
             self.allocator.free(new_url);
             return;
         };
-        self.allocator.free(self.target_title);
-        self.allocator.free(self.target_kind);
-        self.allocator.free(self.target_url);
-        self.allocator.free(self.target_id);
+        self.config_mu.lock();
+        const old_title = self.target_title;
+        const old_kind = self.target_kind;
+        const old_url = self.target_url;
+        const old_id = self.target_id;
         self.target_title = new_title;
         self.target_kind = new_kind;
         self.target_url = new_url;
         self.target_id = new_id;
         self.target_set = true;
+        self.config_mu.unlock();
+        self.allocator.free(old_title);
+        self.allocator.free(old_kind);
+        self.allocator.free(old_url);
+        self.allocator.free(old_id);
     }
 
     /// Test-only start failure injection. Must stay `.none` outside tests.
@@ -768,7 +783,15 @@ fn handleConnection(t: *Transport, conn: RawSocket) !void {
             return;
         }
         const path_id = path[1..];
-        if (!t.target_set or !std.mem.eql(u8, path_id, t.target_id)) {
+        const matched = blk: {
+            t.config_mu.lock();
+            defer t.config_mu.unlock();
+            if (!t.target_set) break :blk false;
+            const decoded = percentDecode(t.allocator, path_id) catch break :blk false;
+            defer if (decoded.owned) t.allocator.free(decoded.bytes);
+            break :blk std.mem.eql(u8, decoded.bytes, t.target_id);
+        };
+        if (!matched) {
             writeBadRequest(stream, &t.shutdown);
             return;
         }
@@ -854,22 +877,33 @@ fn writeVersion(t: *Transport, stream: RawSocket) !void {
     var aw: std.Io.Writer.Allocating = .init(t.allocator);
     defer aw.deinit();
     const w = &aw.writer;
-    try w.writeAll("{\"Browser\":");
-    try writeJsonString(w, t.version_info.browser);
-    try w.writeAll(",\"Protocol-Version\":");
-    try writeJsonString(w, t.version_info.protocol_version);
-    try w.writeAll(",\"V8-Version\":");
-    try writeJsonString(w, t.version_info.v8_version);
-    try w.writeAll(",\"WebKit-Version\":");
-    try writeJsonString(w, t.version_info.webkit_version);
-    try w.writeAll(",\"User-Agent\":");
-    try writeJsonString(w, t.version_info.user_agent);
-    try w.writeByte('}');
+    {
+        t.config_mu.lock();
+        defer t.config_mu.unlock();
+        try w.writeAll("{\"Browser\":");
+        try writeJsonString(w, t.version_info.browser);
+        try w.writeAll(",\"Protocol-Version\":");
+        try writeJsonString(w, t.version_info.protocol_version);
+        try w.writeAll(",\"V8-Version\":");
+        try writeJsonString(w, t.version_info.v8_version);
+        try w.writeAll(",\"WebKit-Version\":");
+        try writeJsonString(w, t.version_info.webkit_version);
+        try w.writeAll(",\"User-Agent\":");
+        try writeJsonString(w, t.version_info.user_agent);
+        try w.writeByte('}');
+    }
     try writeJsonResponse(stream, aw.written(), &t.shutdown);
 }
 
 fn writeProtocol(t: *Transport, stream: RawSocket) !void {
-    try writeJsonResponse(stream, t.protocol_json, &t.shutdown);
+    t.config_mu.lock();
+    const body = t.allocator.dupe(u8, t.protocol_json) catch |err| {
+        t.config_mu.unlock();
+        return err;
+    };
+    t.config_mu.unlock();
+    defer t.allocator.free(body);
+    try writeJsonResponse(stream, body, &t.shutdown);
 }
 
 fn writeTargetList(t: *Transport, stream: RawSocket) !void {
@@ -878,30 +912,103 @@ fn writeTargetList(t: *Transport, stream: RawSocket) !void {
     defer aw.deinit();
     const w = &aw.writer;
 
-    if (!t.target_set) {
-        // No target configured yet — return an empty array, still valid JSON.
-        try w.writeAll("[]");
-    } else {
-        try w.writeByte('[');
-        try w.writeAll("{\"description\":");
-        try writeJsonString(w, t.target_title);
-        try w.writeAll(",\"devtoolsFrontendUrl\":");
-        try writeJsonFmt(t.allocator, w, "devtools://devtools/bundled/js_app.html?ws=localhost:{d}/{s}", .{ t.bound_port, t.target_id });
-        try w.writeAll(",\"id\":");
-        try writeJsonString(w, t.target_id);
-        try w.writeAll(",\"title\":");
-        try writeJsonString(w, t.target_title);
-        try w.writeAll(",\"type\":");
-        try writeJsonString(w, t.target_kind);
-        try w.writeAll(",\"url\":");
-        try writeJsonString(w, t.target_url);
-        try w.writeAll(",\"webSocketDebuggerUrl\":");
-        try writeJsonFmt(t.allocator, w, "ws://localhost:{d}/{s}", .{ t.bound_port, t.target_id });
-        try w.writeByte('}');
-        try w.writeByte(']');
+    {
+        t.config_mu.lock();
+        defer t.config_mu.unlock();
+        if (!t.target_set) {
+            // No target configured yet — return an empty array, still valid JSON.
+            try w.writeAll("[]");
+        } else {
+            const encoded_id = try percentEncodePathSegment(t.allocator, t.target_id);
+            defer t.allocator.free(encoded_id);
+            try w.writeByte('[');
+            try w.writeAll("{\"description\":");
+            try writeJsonString(w, t.target_title);
+            try w.writeAll(",\"devtoolsFrontendUrl\":");
+            try writeJsonFmt(t.allocator, w, "devtools://devtools/bundled/js_app.html?ws=localhost:{d}/{s}", .{ t.bound_port, encoded_id });
+            try w.writeAll(",\"id\":");
+            try writeJsonString(w, t.target_id);
+            try w.writeAll(",\"title\":");
+            try writeJsonString(w, t.target_title);
+            try w.writeAll(",\"type\":");
+            try writeJsonString(w, t.target_kind);
+            try w.writeAll(",\"url\":");
+            try writeJsonString(w, t.target_url);
+            try w.writeAll(",\"webSocketDebuggerUrl\":");
+            try writeJsonFmt(t.allocator, w, "ws://localhost:{d}/{s}", .{ t.bound_port, encoded_id });
+            try w.writeByte('}');
+            try w.writeByte(']');
+        }
     }
 
     try writeJsonResponse(stream, aw.written(), &t.shutdown);
+}
+
+fn isRfc3986Unreserved(c: u8) bool {
+    return (c >= 'A' and c <= 'Z') or
+        (c >= 'a' and c <= 'z') or
+        (c >= '0' and c <= '9') or
+        c == '-' or c == '.' or c == '_' or c == '~';
+}
+
+fn hexDigitUpper(n: u8) u8 {
+    return if (n < 10) '0' + n else 'A' + (n - 10);
+}
+
+fn percentEncodePathSegment(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var extra: usize = 0;
+    for (raw) |c| {
+        if (!isRfc3986Unreserved(c)) extra += 2;
+    }
+    const out = try allocator.alloc(u8, raw.len + extra);
+    var i: usize = 0;
+    for (raw) |c| {
+        if (isRfc3986Unreserved(c)) {
+            out[i] = c;
+            i += 1;
+        } else {
+            out[i] = '%';
+            out[i + 1] = hexDigitUpper(c >> 4);
+            out[i + 2] = hexDigitUpper(c & 0x0F);
+            i += 3;
+        }
+    }
+    return out;
+}
+
+fn hexValue(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return null;
+}
+
+const DecodedSegment = struct {
+    bytes: []const u8,
+    owned: bool,
+};
+
+fn percentDecode(allocator: std.mem.Allocator, raw: []const u8) !DecodedSegment {
+    if (std.mem.indexOfScalar(u8, raw, '%') == null) {
+        return .{ .bytes = raw, .owned = false };
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '%') {
+            if (i + 2 >= raw.len) return error.InvalidEscape;
+            const hi = hexValue(raw[i + 1]) orelse return error.InvalidEscape;
+            const lo = hexValue(raw[i + 2]) orelse return error.InvalidEscape;
+            out.appendAssumeCapacity((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.appendAssumeCapacity(raw[i]);
+            i += 1;
+        }
+    }
+    return .{ .bytes = try out.toOwnedSlice(allocator), .owned = true };
 }
 
 fn writeJsonFmt(allocator: std.mem.Allocator, writer: anytype, comptime fmt: []const u8, args: anytype) !void {
@@ -1145,6 +1252,9 @@ fn readLoop(sess: *Session) !bool {
     const t = sess.transport;
     // Reused per-frame buffer for small frames; for large ones, allocate.
     var small: [4096]u8 = undefined;
+    var frag_active: bool = false;
+    var frag_buf: std.ArrayList(u8) = .empty;
+    defer frag_buf.deinit(t.allocator);
 
     while (!t.shutdown.load(.seq_cst) and !sess.closed.load(.seq_cst)) {
         var hdr_buf: [14]u8 = undefined;
@@ -1196,18 +1306,40 @@ fn readLoop(sess: *Session) !bool {
         if (payload.len > 0) try readExact(sess, payload);
         for (payload, 0..) |*p, i| p.* ^= mask_key[i & 3];
 
-        // Control frames must not be fragmented. We only handle complete frames for data opcodes (no fragmentation support — MVP).
+        // Control frames must not be fragmented and may be interleaved within a fragmented data message (RFC 6455 §5.4).
         switch (opcode) {
-            0x1 => { // text
-                if (!fin) {
-                    // Fragmented text — not supported in MVP.
-                    sess.enqueueClose(1003);
+            0x0 => { // continuation
+                if (!frag_active) {
+                    sess.enqueueClose(1002);
                     return true;
                 }
-                t.fire(.{ .kind = .message, .session_id = sess.id, .payload = payload });
+                if (payload.len > t.max_message_bytes -| frag_buf.items.len) {
+                    sess.enqueueClose(1009);
+                    return true;
+                }
+                try frag_buf.appendSlice(t.allocator, payload);
+                if (fin) {
+                    frag_active = false;
+                    t.fire(.{ .kind = .message, .session_id = sess.id, .payload = frag_buf.items });
+                    frag_buf.deinit(t.allocator);
+                    frag_buf = .empty;
+                }
+            },
+            0x1 => { // text
+                if (frag_active) {
+                    sess.enqueueClose(1002);
+                    return true;
+                }
+                if (fin) {
+                    t.fire(.{ .kind = .message, .session_id = sess.id, .payload = payload });
+                } else {
+                    frag_buf.clearRetainingCapacity();
+                    try frag_buf.appendSlice(t.allocator, payload);
+                    frag_active = true;
+                }
             },
             0x2 => { // binary — not supported
-                sess.enqueueClose(1003);
+                sess.enqueueClose(if (frag_active) 1002 else 1003);
                 return true;
             },
             0x8 => { // close
@@ -1311,14 +1443,23 @@ const max_nested_deliveries: usize = max_sessions * max_queued_frames;
 fn interfaceSetDeliveryObserver(ctx: *anyopaque, observer_ctx: ?*anyopaque, observer: ?*const fn (?*anyopaque, SessionId, u64) void) void {
     const self = interfaceSelf(ctx);
     const in_callback = active_frames.hasDelivery(self);
-    if (!in_callback) self.delivery_mu.lock();
-    defer if (!in_callback) self.delivery_mu.unlock();
+    self.delivery_mu.lock();
+    defer self.delivery_mu.unlock();
     self.delivery_observer_ctx = if (observer != null) observer_ctx else null;
     self.delivery_observer = observer;
+    if (observer == null) {
+        self.nested_head = 0;
+        self.nested_tail = 0;
+        if (!in_callback) {
+            while (self.delivery_inflight != 0) self.delivery_cv.wait(&self.delivery_mu);
+        }
+    }
 }
 
 fn notifyDelivery(self: *Transport, session: SessionId, token: u64) void {
     if (active_frames.hasDelivery(self)) {
+        self.delivery_mu.lock();
+        defer self.delivery_mu.unlock();
         if (self.deinit_started.load(.acquire) or self.delivery_observer == null) return;
         if (self.nested_tail >= self.nested_deliveries.len and self.nested_head > 0) {
             const len = self.nested_tail - self.nested_head;
@@ -1337,31 +1478,46 @@ fn notifyDelivery(self: *Transport, session: SessionId, token: u64) void {
     self.callbackLeaseAcquire();
     defer self.callbackLeaseRelease();
 
-    self.delivery_mu.lock();
-    defer self.delivery_mu.unlock();
-
     var frame: active_frames.Frame = undefined;
     active_frames.enterDelivery(&frame, self);
-    defer {
-        self.nested_head = 0;
-        self.nested_tail = 0;
-        active_frames.leaveDelivery(&frame);
-    }
+    defer active_frames.leaveDelivery(&frame);
 
     var current_session = session;
     var current_token = token;
     while (true) {
+        self.delivery_mu.lock();
         if (self.deinit_started.load(.acquire) or self.delivery_observer == null) {
             self.nested_head = 0;
             self.nested_tail = 0;
+            self.delivery_mu.unlock();
             return;
         }
-        const callback = self.delivery_observer orelse return;
-        callback(self.delivery_observer_ctx, current_session, current_token);
+        const callback = self.delivery_observer orelse {
+            self.delivery_mu.unlock();
+            return;
+        };
+        const callback_ctx = self.delivery_observer_ctx;
+        self.delivery_inflight += 1;
+        self.delivery_mu.unlock();
 
-        if (self.nested_head == self.nested_tail) break;
+        callback(callback_ctx, current_session, current_token);
+
+        self.delivery_mu.lock();
+        std.debug.assert(self.delivery_inflight != 0);
+        self.delivery_inflight -= 1;
+        if (self.delivery_inflight == 0) self.delivery_cv.broadcast();
+        if (self.nested_head == self.nested_tail) {
+            self.delivery_mu.unlock();
+            break;
+        }
         const next = self.nested_deliveries[self.nested_head];
         self.nested_head += 1;
+        if (self.nested_head == self.nested_tail) {
+            self.nested_head = 0;
+            self.nested_tail = 0;
+        }
+        self.delivery_mu.unlock();
+
         current_session = next.session;
         current_token = next.token;
     }

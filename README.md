@@ -60,6 +60,8 @@ pub fn main() !void {
         .id = "main-target",
     });
     try t.start(t, onEvent);
+    // Keep the process alive until shutdown (signal, event loop, etc.).
+    // `examples/echo_server.zig` sleeps briefly and exits as a smoke-test demo.
 }
 ```
 

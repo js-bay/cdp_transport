@@ -24,8 +24,9 @@ pub const TransportInterface = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        /// The host takes shutdown ownership before calling this, including on failure. `deinit` must quiesce callbacks before returning.
+        /// The host takes shutdown ownership before calling this, including on failure. Outside an active transport callback (`EventHandler` or delivery observer), `deinit` must quiesce callbacks and threads before returning; when called re-entrantly from inside an active callback on this transport, `deinit` signals shutdown and returns while deferred teardown completes after all callbacks unwind.
         start: *const fn (ctx: *anyopaque, event_ctx: ?*anyopaque, handler: EventHandler) anyerror!void,
+        /// Outside an active transport callback, blocks until all owned threads, sockets, and active callbacks have finished and frees the transport. Re-entrant calls from inside an active transport callback signal shutdown and defer release until all callbacks unwind.
         deinit: *const fn (ctx: *anyopaque) void,
         /// Consume or copy `text` before returning.
         send_text: *const fn (ctx: *anyopaque, session: SessionId, text: []const u8) bool,
@@ -38,21 +39,24 @@ pub const TransportInterface = struct {
         max_backlog_bytes: ?*const fn (ctx: *anyopaque) usize = null,
         /// An accepted nonzero token is reported to the delivery observer exactly once upon wire delivery, write failure, or frame drop on session close. Not invoked after transport deinit has started or within re-entrant teardown callbacks. Token zero does not request a delivery callback.
         send_text_tracked: ?*const fn (ctx: *anyopaque, session: SessionId, text: []const u8, token: u64) bool = null,
-        /// Setting the observer to null waits for a running callback to return, except when called by that callback itself.
+        /// Setting the observer to null waits for all currently running callbacks on other threads to return, except when called from inside a delivery observer callback for this transport itself.
         set_delivery_observer: ?*const fn (ctx: *anyopaque, observer_ctx: ?*anyopaque, observer: ?*const fn (?*anyopaque, SessionId, u64) void) void = null,
     };
 
     pub fn start(self: *TransportInterface, event_ctx: ?*anyopaque, handler: EventHandler) !void {
         return self.vtable.start(self.ctx, event_ctx, handler);
     }
+    /// Outside an active transport callback, waits for all owned threads, sockets, and callbacks before releasing resources. When called re-entrantly from inside an active callback on this transport, initiates shutdown and defers release until all callbacks unwind.
     pub fn deinit(self: *TransportInterface) void {
         self.vtable.deinit(self.ctx);
     }
     pub fn sendText(self: *TransportInterface, session: SessionId, text: []const u8) bool {
         return self.vtable.send_text(self.ctx, session, text);
     }
+    /// Sends `text` with optional delivery tracking. When `token != 0`, returns `false` if the transport does not support tracked delivery instead of falling back to an untracked send.
     pub fn sendTrackedText(self: *TransportInterface, session: SessionId, text: []const u8, token: u64) bool {
-        if (token != 0 and self.supportsTrackedDelivery()) {
+        if (token != 0) {
+            if (!self.supportsTrackedDelivery()) return false;
             return self.vtable.send_text_tracked.?(self.ctx, session, text, token);
         }
         return self.sendText(session, text);

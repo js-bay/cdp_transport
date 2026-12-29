@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Check formatting
+        run: zig build test-fmt
+      - name: Run tests (Debug)
+        run: zig build test --summary all
+      - name: Run tests (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+      - name: Check example
+        run: zig build check-example
